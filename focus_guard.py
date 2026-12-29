@@ -39,6 +39,8 @@ RUN_VALUE_NAME = "FocusMindGuard"
 
 # 桌面/系统稳定运行必需的进程，硬保护，连白名单都不用加
 PROTECTED_NAMES = {
+    "focusguard.exe",
+    "registry", "memcompression", "system", "system idle process", "idle", "secure system",
     "explorer.exe", "dwm.exe", "csrss.exe", "smss.exe", "wininit.exe", "winlogon.exe",
     "lsass.exe", "services.exe", "svchost.exe", "sihost.exe", "taskhostw.exe",
     "runtimebroker.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
@@ -87,11 +89,9 @@ def verify_password(password: str, cfg: dict) -> bool:
     return hmac.compare_digest(digest, cfg["password_hash"])
 
 
-def generate_password(length: int = 12) -> str:
-    # 去掉容易看混的 0/O、1/l/I，方便手抄
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-    raw = "".join(random.SystemRandom().choice(alphabet) for _ in range(length))
-    return raw[:4] + "-" + raw[4:8] + "-" + raw[8:]
+def generate_password(length: int = 8) -> str:
+    # 纯数字 8 位密码，手机键盘/小键盘输入都方便
+    return "".join(random.SystemRandom().choice("0123456789") for _ in range(length))
 
 
 # ---------------- 白名单与保护规则（纯逻辑，可单测） ----------------
@@ -130,8 +130,8 @@ def classify_process(pid: int, name: str, exe_path: str | None,
                      whitelist: list, own_pid: int, windows_dir: str) -> tuple[str, str]:
     """返回 (动作, 原因)：动作 kill=应结束，skip=放行"""
     lname = (name or "").lower()
-    if pid == own_pid:
-        return "skip", "own_pid"
+    if pid == own_pid or pid == os.getppid():
+        return "skip", "own_or_parent_pid"
     if lname in PROTECTED_NAMES:
         return "skip", "protected_name"
     if not exe_path:
@@ -179,6 +179,9 @@ class GuardCore:
         self.killed_total = 0
         self.trial_total = 0
         self._reported: set = set()
+        self._fail_counts: dict = {}   # key=(pid, create_time) -> 连续结束失败次数
+        self._gave_up: set = set()     # 连续失败达到 max_kill_attempts 的进程，不再重试
+        self.max_kill_attempts = 50
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         # 测试专用：非 None 时只检查指定 pid，避免误伤其他进程
@@ -465,6 +468,8 @@ class GuardCore:
             else:
                 self.cfg["lock_until"] = 0
             self._reported.clear()
+            self._fail_counts.clear()
+            self._gave_up.clear()
             self._save_unlocked()
         try:
             if self.cfg.get("web_guard_enabled"):
@@ -552,11 +557,8 @@ class GuardCore:
                     continue
 
                 # enforce 模式：结束进程
-                if key not in self._reported:
-                    self._reported.add(key)
-                    self.killed_total += 1
-                    handled += 1
-                    self._log_line(f"[已结束] {name} (PID {pid}) {exe_path} - 不在白名单")
+                if key in self._gave_up:
+                    continue
                 try:
                     p = psutil.Process(pid)
                     p.terminate()
@@ -564,8 +566,38 @@ class GuardCore:
                         p.wait(timeout=0.6)
                     except psutil.TimeoutExpired:
                         p.kill()
-                except (psutil.NoSuchProcess, psutil.AccessDenied) as e:
-                    self._log_line(f"结束失败 {name} (PID {pid}): {type(e).__name__}")
+                        try:
+                            p.wait(timeout=0.6)
+                        except psutil.TimeoutExpired:
+                            pass
+                    # 确认进程是否真的死透：terminate 返回成功但进程仍活着，视为本次失败继续重试
+                    still_alive = False
+                    try:
+                        still_alive = psutil.Process(pid).is_running()
+                    except psutil.NoSuchProcess:
+                        still_alive = False
+                    if still_alive:
+                        raise psutil.TimeoutExpired(1.2)
+                    if key not in self._reported:
+                        self._reported.add(key)
+                        self.killed_total += 1
+                        handled += 1
+                        self._log_line(f"[已结束] {name} (PID {pid}) {exe_path} - 不在白名单")
+                    self._fail_counts.pop(key, None)
+                except psutil.NoSuchProcess:
+                    # 进程已自行退出，不算失败，不刷日志
+                    continue
+                except (psutil.AccessDenied, Exception) as e:
+                    fails = self._fail_counts.get(key, 0) + 1
+                    self._fail_counts[key] = fails
+                    if fails == 1:
+                        self._log_line(
+                            f"结束失败 {name} (PID {pid}): {type(e).__name__}（将持续重试至 {self.max_kill_attempts} 次）")
+                    if fails >= self.max_kill_attempts:
+                        self._gave_up.add(key)
+                        self._fail_counts.pop(key, None)
+                        self._log_line(
+                            f"确认无法结束 {name} (PID {pid})：已连续失败 {fails} 次，本次锁定不再重试")
             except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 continue
             except Exception as e:
@@ -574,6 +606,12 @@ class GuardCore:
         # 清理已退出进程的缓存，防内存膨胀
         if len(self._reported) > 500:
             self._reported.intersection_update(current_keys)
+        if self._fail_counts:
+            for k in list(self._fail_counts.keys()):
+                if k not in current_keys:
+                    self._fail_counts.pop(k, None)
+        if self._gave_up:
+            self._gave_up.intersection_update(current_keys)
         return handled
 
     def run_loop(self):

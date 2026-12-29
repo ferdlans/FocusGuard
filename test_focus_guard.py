@@ -15,11 +15,96 @@ from focus_guard import (
 )
 
 
+def test_kill_retry_50_times():
+    """硬骨头进程必须连续重试满 50 次才放弃，中途日志不刷屏；中途杀成功的不放弃"""
+    import tempfile
+    from unittest import mock
+
+    tmp = Path(tempfile.mkdtemp(prefix="fg_retry_test_"))
+    try:
+        core = GuardCore(cfg_path=tmp / "config.json", log_dir=tmp / "logs")
+        logs: list[str] = []
+        core._log_line = logs.append  # type: ignore
+        # 绕过真实磁盘目录依赖，直接内存配置 enforce 模式
+        core.cfg["mode"] = "enforce"
+        core.cfg["lock_until"] = time.time() + 1800
+        core.only_pids = {98001, 98002, 98003, 98004}
+
+        state = {"a": 0, "b": 0, "c": 0, "reg": 0}
+
+        class FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+            def terminate(self):
+                if self.pid == 98001:  # 永远 AccessDenied
+                    state["a"] += 1
+                    raise psutil.AccessDenied(pid=self.pid)
+                if self.pid == 98002:  # 前 10 次失败，第 11 次成功退出
+                    state["b"] += 1
+                    if state["b"] <= 10:
+                        raise psutil.AccessDenied(pid=self.pid)
+                    fake_procs[:] = [fp for fp in fake_procs if fp.info["pid"] != 98002]
+                    return
+                if self.pid == 98003:  # 已自行退出
+                    state["c"] += 1
+                    raise psutil.NoSuchProcess(pid=self.pid)
+            def wait(self, timeout=0.6):
+                return 0
+            def is_running(self):
+                return any(fp.info["pid"] == self.pid for fp in fake_procs)
+            def kill(self):
+                pass
+
+        fake_procs = []
+        for pid, name, exe in [
+            (98001, "stubborn.exe", r"D:\tools\stubborn.exe"),
+            (98002, "stubborn2.exe", r"D:\tools\stubborn2.exe"),
+            (98003, "gone.exe", r"D:\tools\gone.exe"),
+            (98004, "Registry", "C:\\Windows\\System32\\registry.exe"),
+        ]:
+            info = {"pid": pid, "name": name, "exe": exe, "create_time": 1000.0}
+            fake_procs.append(type("P", (), {"info": info})())
+
+        with mock.patch.object(psutil, "process_iter", return_value=fake_procs), \
+             mock.patch.object(psutil, "Process", side_effect=lambda pid: FakeProc(pid)):
+            # 前 49 轮：硬骨头 A 必须每轮都尝试杀，且日志只记 1 次失败摘要
+            for _ in range(49):
+                core.scan_once()
+            assert state["a"] == 49, f"前49轮应尝试49次，实际 {state['a']}"
+            assert not core._gave_up, "未满50次绝不能放弃"
+            fail_logs = [l for l in logs if "结束失败 stubborn.exe" in l]
+            assert len(fail_logs) == 1, f"失败日志不应刷屏，实际 {len(fail_logs)} 条"
+
+            # 第 50 轮：满 50 次，正式放弃并记入汇总日志
+            core.scan_once()
+            assert state["a"] == 50
+            assert any(k[0] == 98001 for k in core._gave_up), "第50次失败后应进入放弃名单"
+            assert any("已连续失败 50 次" in l for l in logs), "缺少第50次放弃汇总日志"
+
+            # 第 51 轮：不再重试 A
+            core.scan_once()
+            assert state["a"] == 50, "放弃后不应继续重试"
+
+            # B 前10次失败、第11次已成功杀掉，未进放弃名单
+            assert state["b"] == 11, f"B 应尝试11次即成功，实际 {state['b']}"
+            assert all(k[0] != 98002 for k in core._gave_up)
+            assert any(k[0] == 98002 for k in core._reported)
+
+            # C 自行退出不计失败、不进放弃名单
+            assert all(k[0] != 98003 for k in core._gave_up)
+            # Registry 保护进程从不调用 terminate（不会走到 FakeProc 分支）
+            assert all(k[0] != 98004 for k in core._gave_up)
+        # Registry 即使伪造了非 Windows 路径，只要 name 在保护名单也应 skip
+        act, _ = classify_process(280, "Registry", r"D:\whatever.exe", [], 9999, r"C:\Windows")
+        assert act == "skip", "Registry 内核进程必须跳过"
+        print("PASS test_kill_retry_50_times")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_password():
     pwd = generate_password()
-    assert len(pwd) == 14 and pwd.count("-") == 2
-    for ch in "0O1lI":
-        assert ch not in pwd
+    assert len(pwd) == 8 and pwd.isdigit(), f"密码应为8位纯数字，实际: {pwd}"
     salt, digest = hash_password(pwd)
     assert pwd not in digest and pwd not in salt
     assert verify_password(pwd, {"password_salt": salt, "password_hash": digest})
