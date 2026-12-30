@@ -102,6 +102,114 @@ def test_kill_retry_50_times():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_enforce_generates_fresh_password():
+    """验证：未锁定开启时生成新密码，弹窗确认后才生效；取消不改密码；锁定中延长不换密码"""
+    import tempfile
+    from pathlib import Path
+    import tkinter as tk
+    import focus_guard as fg
+
+    root = tk.Tk()
+    root.withdraw()
+    tmp = Path(tempfile.mkdtemp(prefix="fg_pw_"))
+    core = fg.GuardCore(cfg_path=tmp / "config.json", log_dir=tmp / "logs")
+    core.set_password("11112222")
+    app = fg.FocusGuardApp.__new__(fg.FocusGuardApp)
+    app.root = root
+    app.core = core
+    app._show_window = lambda: None
+    app.refresh_ui = lambda: None
+
+    class Var:
+        def __init__(self, v):
+            self.v = v
+        def get(self):
+            return self.v
+    app.lock_minutes = Var(30)
+    app.autostart_var = Var(False)
+
+    orig_showinfo = fg.messagebox.showinfo
+    orig_askyesno = fg.messagebox.askyesno
+    fg.messagebox.showinfo = lambda *a, **k: None
+    fg.messagebox.askyesno = lambda *a, **k: True
+
+    def click_dlg_button(text):
+        found = []
+        def walk(w):
+            for ch in w.winfo_children():
+                if isinstance(ch, tk.Button) or isinstance(ch, __import__("tkinter.ttk", fromlist=["Button"]).Button):
+                    if ch.cget("text") == text:
+                        found.append(ch)
+                walk(ch)
+        walk(root)
+        if found:
+            found[0].invoke()
+            return True
+        return False
+
+    try:
+        # 1) 取消：不改原密码、不进入拦截
+        def click_cancel():
+            assert click_dlg_button("取消"), "未找到取消按钮"
+        root.after(150, click_cancel)
+        app.start_enforce()
+        root.update()
+        assert core.cfg["mode"] == "off", "取消后不应开启严格拦截"
+        assert core.check_password("11112222"), "取消后原密码不应改变"
+
+        # 2) 确认：生成新密码并生效，旧密码作废，剪贴板为同一密码
+        captured = {}
+        def click_confirm():
+            # 从弹窗里读出大字密码标签核对
+            labels = []
+            def collect(w):
+                for ch in w.winfo_children():
+                    if isinstance(ch, tk.Label) and str(ch.cget("text")).isdigit():
+                        labels.append(ch.cget("text"))
+                    collect(ch)
+            collect(root)
+            assert labels, "弹窗里未找到密码明文标签"
+            captured["pwd"] = labels[0]
+            captured["clipboard"] = root.clipboard_get()
+            assert click_dlg_button("我已抄好，确认开始拦截")
+        root.after(150, click_confirm)
+        app.start_enforce()
+        root.update()
+
+        new_pwd = captured["pwd"]
+        assert len(new_pwd) == 8 and new_pwd.isdigit()
+        assert captured["clipboard"] == new_pwd, "剪贴板内容应与弹窗密码一致"
+        assert core.cfg["mode"] == "enforce" and core.is_locked(), "确认后应进入严格锁定"
+        assert core.check_password(new_pwd), "新密码应校验通过"
+        assert not core.check_password("11112222"), "旧密码应立即失效"
+        # 测试环境里确认不杀进程，停止拦截恢复 off
+        core.stop_guard()
+
+        # 3) 锁定中延长时长：不换密码（此处用刚确认生成的新密码验证）
+        core.start_mode("enforce", 30)
+        hash_before = core.cfg["password_hash"]
+        app.lock_minutes.v = 120
+        app.start_enforce()
+        assert core.cfg["password_hash"] == hash_before, "延长锁定不应更换密码"
+        core.stop_guard()
+
+        # 4) 锁定中缩短时长：需验当前密码，密码本身不变
+        core.start_mode("enforce", 60)
+        hash_before = core.cfg["password_hash"]
+        app.lock_minutes.v = 15
+        app.ask_password = lambda prompt="": True
+        app.start_enforce()
+        assert core.cfg["password_hash"] == hash_before, "缩短锁定也不应换密码，只验当前密码"
+        core.stop_guard()
+        print("PASS test_enforce_generates_fresh_password")
+    finally:
+        fg.messagebox.showinfo = orig_showinfo
+        fg.messagebox.askyesno = orig_askyesno
+        root.destroy()
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_password():
     pwd = generate_password()
     assert len(pwd) == 8 and pwd.isdigit(), f"密码应为8位纯数字，实际: {pwd}"

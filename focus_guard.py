@@ -1115,29 +1115,36 @@ class FocusGuardApp:
             parent=self.root)
 
     def start_enforce(self):
-        if not self.core.has_password():
-            self.set_random_password_flow()
-            if not self.core.has_password():
-                return
         mins = self.lock_minutes.get()
         if mins < 10:
             messagebox.showwarning("时长太短", "锁定时长最少 10 分钟。", parent=self.root)
             return
-        # 防缩短剩余锁定时间绕过：新截止时间早于当前截止时间时必须验密码
-        cur_until = self.core.cfg.get("lock_until", 0)
-        new_until = time.time() + mins * 60
-        if self.core.is_locked() and new_until < cur_until - 5:
-            if not self.ask_password(prompt="你在缩短锁定时间，需要密码确认："):
+
+        if self.core.is_locked():
+            # 已锁定中：延长时长沿用当前密码；缩短剩余时间必须验当前密码
+            cur_until = self.core.cfg.get("lock_until", 0)
+            new_until = time.time() + mins * 60
+            if new_until < cur_until - 5:
+                if not self.ask_password(prompt="你在缩短锁定时间，需要当前密码确认："):
+                    return
+            ok = messagebox.askyesno(
+                "确认调整严格拦截",
+                f"当前处于锁定中，本次操作将把锁定截止时间调整为 {mins} 分钟后（到点自动解锁）。\n"
+                "密码保持不变。确定继续吗？",
+                parent=self.root)
+            if not ok:
                 return
-        ok = messagebox.askyesno(
-            "确认开始严格拦截",
-            f"将锁定 {mins} 分钟（到点自动停止并解锁）。\n\n"
-            "• 白名单外的程序会被直接结束，请先确认重要文件已保存。\n"
-            "• 建议先跑过『试运行』确认开发工具没被误伤。\n"
-            "• 锁定中退出、停止、删除白名单都需要密码。\n\n确定开始吗？",
-            parent=self.root)
-        if not ok:
-            return
+        else:
+            # 未锁定新开启：每次生成新密码，弹窗展示并确认抄好后才生效
+            pwd = self._prompt_new_password_for_enforce(mins)
+            if not pwd:
+                return
+            try:
+                self.core.set_password(pwd)
+            except Exception as e:
+                messagebox.showerror("密码保存失败", str(e), parent=self.root)
+                return
+
         try:
             self.core.start_mode("enforce", mins)
         except Exception as e:
@@ -1177,6 +1184,61 @@ class FocusGuardApp:
         except Exception as e:
             messagebox.showerror("失败", f"设置开机自启失败：{e}", parent=self.root)
             self.autostart_var.set(bool(self.core.cfg.get("autostart")))
+
+    def _prompt_new_password_for_enforce(self, mins: int) -> str | None:
+        """生成新的 8 位数字密码并弹窗展示；用户点确认后才返回密码（由调用方写入配置），取消返回 None。"""
+        pwd = generate_password()
+        self._show_window()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(pwd)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("本次严格拦截密码")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()  # 模态：确认或取消前不能点主窗口
+        dlg.protocol("WM_DELETE_WINDOW", lambda: dlg.destroy())  # 点 X 等同取消
+
+        confirmed = {"ok": False}
+
+        def copy_again():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(pwd)
+
+        def on_confirm():
+            confirmed["ok"] = True
+            dlg.destroy()
+
+        ttk.Label(dlg, text=f"本次将锁定 {mins} 分钟，你的新密码是：",
+                  font=("Microsoft YaHei UI", 11)).pack(padx=24, pady=(18, 6))
+        pwd_label = tk.Label(dlg, text=pwd, font=("Consolas", 32, "bold"), fg="#1a5fb4")
+        pwd_label.pack(padx=24, pady=4)
+        ttk.Label(
+            dlg,
+            text="（已自动复制到剪贴板，点输入框粘贴或手机备忘录保存即可）\n"
+                 "每次新开启都会换一个新密码，旧密码立即作废。\n"
+                 "锁定期间停止拦截、退出软件、修改白名单都需要它。\n"
+                 "请先确认已抄好再点下方按钮；点取消不会开启拦截，也不改原密码。",
+            justify="left", foreground="#444444",
+        ).pack(padx=24, pady=8)
+
+        bar = ttk.Frame(dlg)
+        bar.pack(pady=(4, 16))
+        ttk.Button(bar, text="重新复制", command=copy_again).pack(side="left", padx=6)
+        ttk.Button(bar, text="我已抄好，确认开始拦截", command=on_confirm).pack(side="left", padx=6)
+        ttk.Button(bar, text="取消", command=dlg.destroy).pack(side="left", padx=6)
+
+        # 居中到主窗口附近
+        dlg.update_idletasks()
+        try:
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dlg.winfo_width()) // 2)
+            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dlg.winfo_height()) // 2)
+            dlg.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+        self.root.wait_window(dlg)
+        return pwd if confirmed["ok"] else None
 
     def set_random_password_flow(self):
         pwd = generate_password()
